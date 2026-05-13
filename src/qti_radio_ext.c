@@ -99,6 +99,7 @@ enum qti_radio_ext_signal {
     SIGNAL_EXT_ON_RING,
     SIGNAL_EXT_ON_INCOMING_SMS,
     SIGNAL_EXT_ON_SMS_REPORT,
+    SIGNAL_EXT_ON_RINGBACK_TONE,
     SIGNAL_COUNT
 };
 
@@ -107,6 +108,7 @@ enum qti_radio_ext_signal {
 #define SIGNAL_EXT_ON_RING_NAME                     "qti-radio-ext-on-ring"
 #define SIGNAL_EXT_ON_INCOMING_SMS_NAME             "qti-radio-ext-on-incoming-sms"
 #define SIGNAL_EXT_ON_SMS_REPORT_NAME               "qti-radio-ext-on-sms-report"
+#define SIGNAL_EXT_ON_RINGBACK_TONE_NAME            "qti-radio-ext-on-ringback-tone"
 
 static guint qti_radio_ext_signals[SIGNAL_COUNT] = { 0 };
 
@@ -345,8 +347,12 @@ qti_radio_ext_handle_ims_reg_status_report(
     const QtiRadioRegInfo* info =
         qti_radio_ext_read_ims_reg_status_info(self, &reader);
 
-    g_signal_emit(self, qti_radio_ext_signals[SIGNAL_IMS_REG_STATUS_CHANGED],
-                    0, info->state);
+    if (info) {
+        g_signal_emit(self, qti_radio_ext_signals[SIGNAL_IMS_REG_STATUS_CHANGED],
+                        0, info->state);
+    } else {
+        ofono_warn("Failed to parse reg status");
+    }
 }
 
 static
@@ -398,7 +404,8 @@ qti_ims_call_info_new(
     dest->flags = BINDER_EXT_CALL_FLAG_IMS | BINDER_EXT_CALL_FLAG_INCOMING;
 
     dest->number = ptr;
-    memcpy(ptr, number.data.str, number_len);
+    if (number.data.str && number_len > 0)
+        memcpy(ptr, number.data.str, number_len);
     ptr += G_ALIGN8(number_len + 1);
 
     return dest;
@@ -448,6 +455,23 @@ qti_radio_ext_handle_call_state_indication(
     }
 }
 
+static
+void
+qti_radio_ext_handle_ringback_tone_indication(
+    QtiRadioExt* self,
+    const GBinderReader* args)
+{
+    gboolean status;
+    GBinderReader reader;
+
+    gbinder_reader_copy(&reader, args);
+    if (gbinder_reader_read_bool(&reader, &status)) {
+        g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_RINGBACK_TONE], 0, status);
+    }
+
+    DBG("%s: failed to parse ringback tone data", self->slot);
+}
+
 /*
 typedef struct qti_radio_incoming_ims_sms {
     GBinderHidlString format RADIO_ALIGNED(8);
@@ -482,6 +506,7 @@ qti_radio_ext_handle_incoming_sms_indication(
         gutil_log_dump(&qti_radio_ext_binder_dump_module, GLOG_LEVEL_VERBOSE, "  ", pdu_copy, pdu_len);
 
         g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_INCOMING_SMS], 0, pdu_copy, pdu_len);
+        g_free((void*)pdu_copy);
     } else {
         DBG("%s: failed to parse incoming SMS data", self->slot);
     }
@@ -524,6 +549,7 @@ qti_radio_ext_handle_sms_report_indication(
         gutil_log_dump(&qti_radio_ext_binder_dump_module, GLOG_LEVEL_VERBOSE, "  ", pdu_copy, pdu_len);
 
         g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_SMS_REPORT], 0, pdu_copy, pdu_len, message_ref);
+        g_free((void*)pdu_copy);
     } else {
         DBG("%s: failed to parse SMS status report data", self->slot);
     }
@@ -558,6 +584,9 @@ qti_radio_ext_indication(
             return NULL;
         case QTI_RADIO_IND_RING_INDICATION:
             g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_RING], 0);
+            return NULL;
+        case QTI_RADIO_IND_RINGBACK_TONE_INDICATION:
+            qti_radio_ext_handle_ringback_tone_indication(self, &args);
             return NULL;
         }
     } else if (g_str_equal(iface, QTI_RADIO_INDICATION_1_1)) {
@@ -611,6 +640,16 @@ qti_radio_ext_add_ring_handler(
 {
     return (G_LIKELY(self) && G_LIKELY(handler)) ? g_signal_connect(self,
         SIGNAL_EXT_ON_RING_NAME, G_CALLBACK(handler), user_data) : 0;
+}
+
+gulong
+qti_radio_ext_add_ringback_tone_handler(
+    QtiRadioExt* self,
+    QtiRadioExtRingbackToneFunc handler,
+    void* user_data)
+{
+    return (G_LIKELY(self) && G_LIKELY(handler)) ? g_signal_connect(self,
+        SIGNAL_EXT_ON_RINGBACK_TONE_NAME, G_CALLBACK(handler), user_data) : 0;
 }
 
 gulong
@@ -733,7 +772,7 @@ qti_radio_ext_request_alloc(
     req->radio = self;
     req->response_code = resp;
     req->handle_response = handler;
-    req->id = qti_radio_ext_new_req_id(self);
+    req->id = qti_radio_ext_new_req_id();
     req->free = qti_radio_ext_request_default_free;
     req->destroy = destroy;
     req->user_data = user_data;
@@ -1424,6 +1463,11 @@ qti_radio_ext_finalize(
     QtiRadioExt* self = THIS(object);
 
     g_free(self->slot);
+    g_hash_table_destroy(self->requests);
+    gbinder_client_unref(self->client);
+    gbinder_local_object_unref(self->response);
+    gbinder_local_object_unref(self->indication);
+    gutil_idle_pool_destroy(self->pool);
     G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
 }
 
@@ -1455,6 +1499,10 @@ qti_radio_ext_class_init(
         g_signal_new(SIGNAL_EXT_ON_RING_NAME, G_OBJECT_CLASS_TYPE(klass),
             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
             0);
+    qti_radio_ext_signals[SIGNAL_EXT_ON_RINGBACK_TONE] =
+        g_signal_new(SIGNAL_EXT_ON_RINGBACK_TONE_NAME, G_OBJECT_CLASS_TYPE(klass),
+            G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
+            1, G_TYPE_BOOLEAN);
     qti_radio_ext_signals[SIGNAL_EXT_ON_INCOMING_SMS] =
         g_signal_new(SIGNAL_EXT_ON_INCOMING_SMS_NAME, G_OBJECT_CLASS_TYPE(klass),
             G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE,
