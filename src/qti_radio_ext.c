@@ -157,7 +157,7 @@ static struct ofono_debug_desc logger_dump OFONO_DEBUG_ATTR = {
 
 static
 guint
-qti_radio_ext_new_req_id(QtiRadioExt* self)
+qti_radio_ext_new_req_id()
 {
     // Start from 1
     static guint last_id = 1;
