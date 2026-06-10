@@ -16,6 +16,7 @@
  */
 
 #include <glib-object.h>
+#include <string.h>
 
 #include "qti_radio_ext.h"
 #include "qti_radio_ext_types.h"
@@ -480,6 +481,160 @@ typedef struct qti_radio_incoming_ims_sms {
 } RADIO_ALIGNED(8) QtiRadioIncomingImsSms;
 */
 
+/*
+ * Convert Qualcomm's proprietary CDMA/3GPP2 IMS SMS PDU to a 3GPP SMS-DELIVER
+ * PDU that ofono can decode.
+ *
+ * Verizon delivers incoming IMS SMS as 3GPP2 with encoding 0x02 (7-bit ASCII).
+ * The modem PDU has pdu[0]=0x00 (SMSC prefix) and pdu[1..N] structured as:
+ *   tpdu[15]:      address digit count
+ *   tpdu[16+N]:    ASCII address digits
+ *   tpdu[36]:      bearer data length
+ *   tpdu[37+]:     C.S0015-B bearer data subparameters
+ *     ID 0x01 (User Data): [5b encoding][8b num_chars][N*7b chars MSB-first]
+ *     ID 0x03 (Timestamp): 6 bytes plain BCD [YY MM DD HH MM SS]
+ *
+ * Returns a newly-allocated 3GPP PDU (with 0x00 SMSC prefix) on success,
+ * NULL on failure (caller must g_free).
+ */
+static guint8*
+qti_sms_cdma_to_gsm(const guint8* pdu, guint pdu_len, guint* out_len)
+{
+    if (pdu_len < 39) {
+        ofono_error("cdma_to_gsm: PDU too short (%u)", pdu_len);
+        return NULL;
+    }
+
+    const guint8* tpdu = pdu + 1;   /* skip SMSC byte */
+    const guint tpdu_len = pdu_len - 1;
+
+    guint addr_len = tpdu[15];
+    if (addr_len == 0 || 16 + addr_len > tpdu_len) {
+        ofono_error("cdma_to_gsm: bad addr_len %u", addr_len);
+        return NULL;
+    }
+    const guint8* addr_ascii = tpdu + 16;
+
+    guint bearer_len = tpdu[36];
+    if (37 + bearer_len > tpdu_len) {
+        ofono_error("cdma_to_gsm: bearer_len %u out of bounds", bearer_len);
+        return NULL;
+    }
+    const guint8* bearer = tpdu + 37;
+
+    /* Parse C.S0015-B bearer data subparameters */
+    const guint8* ud_bytes = NULL;
+    guint ud_byte_len = 0;
+    const guint8* ts = NULL;
+
+    for (guint i = 0; i + 1 < bearer_len; ) {
+        guint8 sp_id  = bearer[i];
+        guint8 sp_len = bearer[i + 1];
+        if (i + 2 + sp_len > bearer_len) break;
+        if (sp_id == 0x01) {
+            ud_bytes    = bearer + i + 2;
+            ud_byte_len = sp_len;
+        } else if (sp_id == 0x03 && sp_len == 6) {
+            ts = bearer + i + 2;
+        }
+        i += 2 + sp_len;
+    }
+
+    if (!ud_bytes || ud_byte_len < 2) {
+        ofono_error("cdma_to_gsm: no user data subparam");
+        return NULL;
+    }
+
+    /* User Data bit layout (MSB-first bit stream):
+     *   bits  0-4 : encoding (5 bits)
+     *   bits  5-12: num_chars (8 bits)
+     *   bits 13+  : characters (7 bits each for 7-bit ASCII)
+     */
+    guint8 encoding  = (ud_bytes[0] >> 3) & 0x1F;
+    guint8 num_chars = (guint8)(((ud_bytes[0] & 0x07) << 5) | ((ud_bytes[1] >> 3) & 0x1F));
+
+    if (encoding != 0x02) {
+        GString* hex = g_string_new(NULL);
+        for (guint k = 0; k < pdu_len; k++)
+            g_string_append_printf(hex, "%02x", pdu[k]);
+        ofono_error("cdma_to_gsm: unsupported encoding 0x%02x (pdu_len=%u): %s",
+                    encoding, pdu_len, hex->str);
+        g_string_free(hex, TRUE);
+        return NULL;
+    }
+
+    if (num_chars > 160) num_chars = 160;
+
+    /* Extract 7-bit ASCII chars from MSB-first packed bit stream starting at bit 13 */
+    guint8* chars = (guint8*)g_malloc0(num_chars);
+    for (guint c = 0; c < num_chars; c++) {
+        guint8 val = 0;
+        for (guint b = 0; b < 7; b++) {
+            guint bo       = 13 + c * 7 + b;
+            guint byte_idx = bo / 8;
+            guint bit_idx  = 7 - (bo % 8);
+            if (byte_idx < ud_byte_len)
+                val = (guint8)((val << 1) | ((ud_bytes[byte_idx] >> bit_idx) & 1));
+        }
+        chars[c] = val & 0x7F;
+    }
+
+    /* ASCII address -> BCD semi-octets (nibble-swapped pairs) */
+    guint bcd_len = (addr_len + 1) / 2;
+    guint8 bcd_addr[20] = {0};
+    for (guint k = 0; k < addr_len; k++) {
+        guint8 digit = (addr_ascii[k] >= '0' && addr_ascii[k] <= '9')
+                       ? addr_ascii[k] - '0' : 0xF;
+        if (k % 2 == 0) bcd_addr[k/2]  =  digit;
+        else             bcd_addr[k/2] |= (digit << 4);
+    }
+    if (addr_len % 2) bcd_addr[bcd_len - 1] |= 0xF0;
+
+    /* CDMA plain BCD timestamp -> 3GPP nibble-swapped SCTS */
+    guint8 scts[7] = {0};
+    if (ts) {
+        for (int k = 0; k < 6; k++) {
+            guint8 hi = (ts[k] >> 4) & 0x0F;
+            guint8 lo =  ts[k]       & 0x0F;
+            scts[k] = (guint8)((lo << 4) | hi);
+        }
+    }
+
+    guint ud_out_bytes = (num_chars * 7 + 7) / 8;
+    guint out_size = 1 + 1 + 1 + 1 + bcd_len + 1 + 1 + 7 + 1 + ud_out_bytes;
+    guint8* out = (guint8*)g_malloc0(out_size);
+    guint pos = 0;
+
+    out[pos++] = 0x00;              /* SMSC length (none) */
+    out[pos++] = 0x04;              /* SMS-DELIVER, no UDH */
+    out[pos++] = (guint8)addr_len;
+    out[pos++] = 0x81;              /* TON=unknown, NPI=ISDN */
+    memcpy(out + pos, bcd_addr, bcd_len);
+    pos += bcd_len;
+    out[pos++] = 0x00;              /* TP-PID */
+    out[pos++] = 0x00;              /* TP-DCS: GSM 7-bit default */
+    memcpy(out + pos, scts, 7);
+    pos += 7;
+    out[pos++] = (guint8)num_chars; /* TP-UDL (character count for 7-bit) */
+
+    /* Re-pack 7-bit chars LSB-first (3GPP) from MSB-first CDMA source */
+    for (guint b = 0; b < ud_out_bytes; b++) {
+        guint8 byte_val = 0;
+        for (guint bit = 0; bit < 8; bit++) {
+            guint char_idx    = (b * 8 + bit) / 7;
+            guint bit_in_char = (b * 8 + bit) % 7;
+            if (char_idx < num_chars)
+                byte_val |= (guint8)(((chars[char_idx] >> bit_in_char) & 1) << bit);
+        }
+        out[pos++] = byte_val;
+    }
+
+    g_free(chars);
+
+    *out_len = pos;
+    return out;
+}
+
 static
 void
 qti_radio_ext_handle_incoming_sms_indication(
@@ -494,21 +649,31 @@ qti_radio_ext_handle_incoming_sms_indication(
 
     if (sms) {
         const char *format = sms->format.data.str ? sms->format.data.str : "";
-        const guint32 verstat = sms->verstat;
         const guint pdu_len = sms->pdu.count;
-        const void* pdu = sms->pdu.data.ptr;
+        const guint8* pdu = (const guint8*)sms->pdu.data.ptr;
 
-        // copy pdu to a new buffer
-        const void* pdu_copy = g_memdup2(pdu, pdu_len);
+        ofono_info("%s: incoming IMS SMS format=%s pdu_len=%u",
+                   self->slot, format, pdu_len);
 
-        DBG("%s: Incoming SMS indication format:%s verstat:%d pdu_len:%d",
-            self->slot, format, verstat, pdu_len);
-        gutil_log_dump(&qti_radio_ext_binder_dump_module, GLOG_LEVEL_VERBOSE, "  ", pdu_copy, pdu_len);
+        guint8* emit_pdu = NULL;
+        guint   emit_len = 0;
 
-        g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_INCOMING_SMS], 0, pdu_copy, pdu_len);
-        g_free((void*)pdu_copy);
+        if (g_str_equal(format, "3gpp2")) {
+            emit_pdu = qti_sms_cdma_to_gsm(pdu, pdu_len, &emit_len);
+            if (!emit_pdu)
+                ofono_error("%s: 3gpp2->3gpp SMS conversion failed", self->slot);
+        } else {
+            emit_pdu = (guint8*)g_memdup2(pdu, pdu_len);
+            emit_len = pdu_len;
+        }
+
+        if (emit_pdu) {
+            g_signal_emit(self, qti_radio_ext_signals[SIGNAL_EXT_ON_INCOMING_SMS],
+                          0, emit_pdu, emit_len);
+            g_free(emit_pdu);
+        }
     } else {
-        DBG("%s: failed to parse incoming SMS data", self->slot);
+        ofono_error("%s: failed to parse incoming SMS indication", self->slot);
     }
 }
 
@@ -1149,7 +1314,7 @@ qti_radio_ext_dial_args(
     }
 
     dial_request_writer->call_details.call_type = QTI_RADIO_CALL_TYPE_VOICE;
-    dial_request_writer->call_details.call_domain = QTI_RADIO_CALL_DOMAIN_UNKNOWN;
+    dial_request_writer->call_details.call_domain = QTI_RADIO_CALL_DOMAIN_AUTOMATIC;
     dial_request_writer->call_details.extras_length = 0;
 
     dial_request_writer->call_details.extras.count = 0;
@@ -1169,7 +1334,7 @@ qti_radio_ext_dial_args(
     dial_request_writer->call_details.cause_code = 0; // none
     dial_request_writer->call_details.rtt_mode = 0;
 
-    dial_request_writer->has_call_details = FALSE;
+    dial_request_writer->has_call_details = TRUE;
     dial_request_writer->has_is_conference_uri = FALSE;
     dial_request_writer->is_conference_uri = FALSE;
     dial_request_writer->has_is_call_pull = FALSE;
